@@ -1,0 +1,602 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+// TradeVisorAI — GG33 Timing Filter | independent TradingView overlay
+// Clean BUY/SELL entries and technical EXIT cues, directional ATR channel,
+// prior-session levels, multi-timeframe confluence, and a compact dashboard.
+//
+// Transparent confluence inputs: chart EMA trend/slope, 3 confirmed higher
+// timeframes, DMI/ADX, RSI, MACD, Stochastic, CCI, Donchian structure, VWAP,
+// ATR channel/expansion, and relative volume (range fallback when unavailable).
+// This is a defined indicator set, NOT a claim to scan 200+ indicators or to
+// reproduce Tradevisor.ai's private AI model, data, accuracy, or alert latency.
+//
+// Confirmed bar close is the default signal/alert mode. Optional Fast intrabar
+// alerts may repaint; historical outcome statistics count confirmed cues only.
+// Higher-timeframe values use previous completed candles only. No stop, target,
+// sizing, or account-risk rules are included; signal state is not a live
+// brokerage position. The confluence score is not a win probability.
+//
+// GG33: Green = Universal Day 3/8, calendar day 28, or Master 11/22/33;
+// Red = Universal 7; otherwise Neutral. Green modestly lowers the threshold;
+// Red raises the threshold and mutes labels. Universal 3 gets a small LP3
+// preference (birthdate 04/09/2006). Red wins if calendar 28 overlaps U7.
+//
+// All TradingView market types are enabled except symbols classified as crypto.
+// No affiliation with TradevisorAI/Tradevisor.ai. Educational tool only.
+// ═══════════════════════════════════════════════════════════════════════════
+
+indicator(
+     "TradeVisorAI — GG33 Timing Filter",
+     shorttitle = "TradeVisorAI",
+     overlay = true,
+     max_labels_count = 500,
+     max_lines_count = 20,
+     max_bars_back = 500)
+
+// ── Trend, channel & confirmed multi-timeframe context ──────────────────────
+grpTrend = "Trend & Multi-Timeframe"
+emaFastLen = input.int(20, "Fast EMA length", minval = 5, group = grpTrend)
+emaSlowLen = input.int(50, "Midline EMA length", minval = 10, group = grpTrend)
+emaHTFLen = input.int(200, "MTF bias EMA length", minval = 20, group = grpTrend)
+confirmTF1 = input.timeframe("240", "Confirm timeframe 1 (default 4H)", group = grpTrend)
+confirmTF2 = input.timeframe("D", "Confirm timeframe 2 (default 1D)", group = grpTrend)
+confirmTF3 = input.timeframe("W", "Confirm timeframe 3 (default 1W)", group = grpTrend)
+atrLen = input.int(14, "ATR length", minval = 5, group = grpTrend)
+atrMult = input.float(2.0, "Channel width (ATR ×)", minval = 0.5, step = 0.1, group = grpTrend)
+showBands = input.bool(true, "Show ATR trend channel", group = grpTrend)
+showMid = input.bool(true, "Show midline EMA", group = grpTrend)
+showHTF = input.bool(true, "Show confirmed EMA for timeframe 2", group = grpTrend)
+
+// ── Signal confluence ───────────────────────────────────────────────────────
+grpSignal = "Signals & Confluence"
+rsiLen = input.int(14, "RSI length", minval = 2, group = grpSignal)
+stochLen = input.int(14, "Stochastic length", minval = 2, group = grpSignal)
+cciLen = input.int(20, "CCI length", minval = 5, group = grpSignal)
+diLen = input.int(14, "DMI length", minval = 2, group = grpSignal)
+adxSmooth = input.int(14, "ADX smoothing", minval = 2, group = grpSignal)
+adxMin = input.float(18.0, "ADX trend-strength threshold", minval = 5, step = 0.5, group = grpSignal)
+donLen = input.int(20, "Donchian structure length", minval = 5, group = grpSignal)
+sensitivityPreset = input.string("Standard", "Signal sensitivity", options = ["Conservative", "Standard", "Responsive"], group = grpSignal, tooltip = "Standard preserves the original 70 trigger and 5-bar cooldown. Conservative raises the trigger and lengthens cooldown; Responsive lowers both and may produce more signals, not better results.")
+threshold = input.int(70, "Base confluence trigger threshold (0–100)", minval = 55, maxval = 90, group = grpSignal, tooltip = "Composite technical score only. It is not a win probability, forecast accuracy, or expected return. Sensitivity presets adjust this bounded base value by at most 5 points.")
+cooldown = input.int(5, "Base minimum bars between entry/reversal cues", minval = 1, maxval = 100, group = grpSignal, tooltip = "Sensitivity presets adjust this bounded base value by at most 3 bars.")
+int sensitivityThreshold = sensitivityPreset == "Conservative" ? math.min(90, threshold + 5) : sensitivityPreset == "Responsive" ? math.max(55, threshold - 5) : threshold
+int sensitivityCooldown = sensitivityPreset == "Conservative" ? math.min(100, cooldown + 3) : sensitivityPreset == "Responsive" ? math.max(1, cooldown - 3) : cooldown
+showLabels = input.bool(true, "Show BUY / SELL labels", group = grpSignal)
+showExitLabels = input.bool(true, "Show technical EXIT labels", group = grpSignal)
+useVWAP = input.bool(true, "Use VWAP in structure score (EMA fallback if unavailable)", group = grpSignal)
+
+grpAlerts = "Alerts & Delivery"
+alertFormat = input.string("Plain text", "Dynamic alert payload", options = ["Plain text", "Discord JSON", "Structured JSON"], group = grpAlerts, tooltip = "Use Structured JSON with Make Custom Webhook → Google Sheets or another receiver. Put the webhook URL in the TradingView alert's Webhook URL field, never in Pine. Webhook delivery requires a TradingView plan with webhook access.")
+alertTiming = input.string("Confirmed bar close", "Alert timing", options = ["Confirmed bar close", "Fast intrabar (may repaint)"], group = grpAlerts, tooltip = "Confirmed bar close is the non-repainting default. Fast intrabar can alert before the candle closes; conditions and labels may disappear or change. Historical outcome statistics always count confirmed cues only.")
+bool fastIntrabar = alertTiming == "Fast intrabar (may repaint)"
+bool signalTimingOK = barstate.isconfirmed or (fastIntrabar and barstate.isrealtime)
+string alertFrequency = fastIntrabar ? alert.freq_once_per_bar : alert.freq_once_per_bar_close
+
+grpBacktest = "Historical Signal Outcomes"
+showBacktestStats = input.bool(true, "Show historical W/L summary", group = grpBacktest)
+backtestStart = input.time(timestamp("01 Jan 2020 00:00 +0000"), "Count signal cues from", group = grpBacktest)
+
+// ── Key levels ──────────────────────────────────────────────────────────────
+grpLevels = "Key Levels"
+showLevels = input.bool(true, "Show prior-day and prior-week levels", group = grpLevels)
+showPivots = input.bool(true, "Show daily Pivot, R1 and S1", group = grpLevels)
+
+// ── GG33 timing filter ──────────────────────────────────────────────────────
+grpGG33 = "GG33 Universal Day Filter"
+showDash = input.bool(true, "Show TradeVisorAI dashboard", group = grpGG33)
+muteRed = input.bool(true, "Red Universal 7: raise threshold and mute labels", group = grpGG33)
+lp3Boost = input.bool(true, "Life Path 3 emphasis on Universal 3", group = grpGG33)
+calendarTz = input.string("Africa/Nairobi", "Calendar timezone for Universal Day", group = grpGG33, tooltip = "Date used by the GG33 filter. Default is Nairobi time; use an IANA timezone such as Etc/UTC if preferred.")
+
+// ── GG33 Universal Day calculation ──────────────────────────────────────────
+// Mirrors gg33.py: sum all digits of zero-padded YYYYMMDD, preserving 11/22/33.
+f_reduceMaster(int n) =>
+    int r = n
+    if r > 33
+        r := int(r / 10) + (r % 10)
+    if r > 9 and r != 11 and r != 22 and r != 33
+        r := int(r / 10) + (r % 10)
+    r
+
+int calYear = year(time, calendarTz)
+int calMonth = month(time, calendarTz)
+int calDay = dayofmonth(time, calendarTz)
+int yearDigitSum = int(calYear / 1000) + int((calYear / 100) % 10) + int((calYear / 10) % 10) + (calYear % 10)
+int monthDigitSum = int(calMonth / 10) + (calMonth % 10)
+int dayDigitSum = int(calDay / 10) + (calDay % 10)
+int dateDigitSum = yearDigitSum + monthDigitSum + dayDigitSum
+int universalDay = f_reduceMaster(dateDigitSum)
+
+bool isMasterDay = universalDay == 11 or universalDay == 22 or universalDay == 33
+bool isRedDay = universalDay == 7
+bool isGreenDay = isMasterDay or ((universalDay == 3 or universalDay == 8 or calDay == 28) and not isRedDay)
+bool isLP3Day = universalDay == 3
+string dayColor = isGreenDay ? "Green" : isRedDay ? "Red" : "Neutral"
+string dayDate = str.tostring(calYear) + "-" + str.tostring(calMonth) + "-" + str.tostring(calDay)
+
+// ── Market gate: allow every TradingView symbol except crypto ────────────────
+// Use TradingView's asset classification instead of ticker-name substrings so
+// unrelated non-crypto tickers are not blocked by coincidental characters.
+bool isCrypto = syminfo.type == "crypto"
+bool marketAllowed = not isCrypto
+
+// ── Chart-timeframe measures ─────────────────────────────────────────────────
+float emaFast = ta.ema(close, emaFastLen)
+float emaMid = ta.ema(close, emaSlowLen)
+float atrValue = ta.atr(atrLen)
+float atrAverage = ta.sma(atrValue, 14)
+float upperBand = emaFast + atrValue * atrMult
+float lowerBand = emaFast - atrValue * atrMult
+float rsiValue = ta.rsi(close, rsiLen)
+[macdLine, macdSignal, macdHist] = ta.macd(close, 12, 26, 9)
+float stochValue = ta.stoch(close, high, low, stochLen)
+float cciValue = ta.cci(hlc3, cciLen)
+[plusDI, minusDI, adxValue] = ta.dmi(diLen, adxSmooth)
+float donchianHigh = ta.highest(high, donLen)[1]
+float donchianLow = ta.lowest(low, donLen)[1]
+float vwapValue = ta.vwap(hlc3)
+float volumeAverage = ta.sma(volume, 20)
+
+// Prior completed HTF candles only. The [1] offsets make lookahead_on safe:
+// each requested close/EMA is frozen until the next HTF candle is complete.
+[tf1Close, tf1Ema] = request.security(
+     syminfo.tickerid,
+     confirmTF1,
+     [close[1], ta.ema(close, emaHTFLen)[1]],
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on)
+[tf2Close, tf2Ema] = request.security(
+     syminfo.tickerid,
+     confirmTF2,
+     [close[1], ta.ema(close, emaHTFLen)[1]],
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on)
+[tf3Close, tf3Ema] = request.security(
+     syminfo.tickerid,
+     confirmTF3,
+     [close[1], ta.ema(close, emaHTFLen)[1]],
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on)
+
+int chartSeconds = timeframe.in_seconds(timeframe.period)
+int tf1Seconds = timeframe.in_seconds(confirmTF1)
+int tf2Seconds = timeframe.in_seconds(confirmTF2)
+int tf3Seconds = timeframe.in_seconds(confirmTF3)
+bool useTF1 = tf1Seconds > chartSeconds and not na(tf1Close) and not na(tf1Ema)
+bool useTF2 = tf2Seconds > chartSeconds and confirmTF2 != confirmTF1 and not na(tf2Close) and not na(tf2Ema)
+bool useTF3 = tf3Seconds > chartSeconds and confirmTF3 != confirmTF1 and confirmTF3 != confirmTF2 and not na(tf3Close) and not na(tf3Ema)
+int tf1Bias = tf1Close > tf1Ema ? 1 : tf1Close < tf1Ema ? -1 : 0
+int tf2Bias = tf2Close > tf2Ema ? 1 : tf2Close < tf2Ema ? -1 : 0
+int tf3Bias = tf3Close > tf3Ema ? 1 : tf3Close < tf3Ema ? -1 : 0
+int mtfAvailable = (useTF1 ? 1 : 0) + (useTF2 ? 1 : 0) + (useTF3 ? 1 : 0)
+int mtfBullVotes = (useTF1 and tf1Bias == 1 ? 1 : 0) + (useTF2 and tf2Bias == 1 ? 1 : 0) + (useTF3 and tf3Bias == 1 ? 1 : 0)
+int mtfBearVotes = (useTF1 and tf1Bias == -1 ? 1 : 0) + (useTF2 and tf2Bias == -1 ? 1 : 0) + (useTF3 and tf3Bias == -1 ? 1 : 0)
+int mtfScore = (useTF1 ? tf1Bias * 4 : 0) + (useTF2 ? tf2Bias * 4 : 0) + (useTF3 ? tf3Bias * 4 : 0)
+string mtfText = "Bull " + str.tostring(mtfBullVotes) + " · Bear " + str.tostring(mtfBearVotes) + " / " + str.tostring(mtfAvailable)
+
+// ── Transparent weighted confluence ─────────────────────────────────────────
+// Trend: EMA position/slope, DMI direction in stronger trends, and MTF votes.
+int trendScore = 0
+if close > emaMid
+    trendScore += 15
+else if close < emaMid
+    trendScore -= 15
+if emaFast > emaMid
+    trendScore += 10
+else if emaFast < emaMid
+    trendScore -= 10
+if emaMid > emaMid[5]
+    trendScore += 5
+else if emaMid < emaMid[5]
+    trendScore -= 5
+if adxValue >= adxMin
+    if plusDI > minusDI
+        trendScore += 5
+    else if minusDI > plusDI
+        trendScore -= 5
+trendScore += mtfScore
+bool trendBull = trendScore > 0
+bool trendBear = trendScore < 0
+
+// Momentum: RSI, MACD histogram, Stochastic and CCI agree/disagree by direction.
+int momentumScore = 0
+if rsiValue > 55
+    momentumScore += 10
+else if rsiValue < 45
+    momentumScore -= 10
+if macdHist > 0
+    momentumScore += 10
+else if macdHist < 0
+    momentumScore -= 10
+if macdHist > macdHist[1]
+    momentumScore += 5
+else if macdHist < macdHist[1]
+    momentumScore -= 5
+if stochValue > 55
+    momentumScore += 5
+else if stochValue < 45
+    momentumScore -= 5
+if cciValue > 50
+    momentumScore += 5
+else if cciValue < -50
+    momentumScore -= 5
+
+// Structure: prior range break, VWAP (EMA fallback), ATR channel extension.
+int structureScore = 0
+if close > donchianHigh
+    structureScore += 10
+else if close < donchianLow
+    structureScore -= 10
+if useVWAP and not na(vwapValue)
+    if close > vwapValue
+        structureScore += 10
+    else if close < vwapValue
+        structureScore -= 10
+else
+    if close > emaFast
+        structureScore += 10
+    else if close < emaFast
+        structureScore -= 10
+if close > upperBand
+    structureScore += 5
+else if close < lowerBand
+    structureScore -= 5
+
+// Volatility/participation confirms the trend direction, never bullish by itself.
+int activityStrength = 0
+if atrValue > atrAverage
+    activityStrength += 10
+if not na(volume) and not na(volumeAverage) and volumeAverage > 0
+    if volume > volumeAverage
+        activityStrength += 10
+else if (high - low) > atrValue * 0.8
+    activityStrength += 10
+int directionalActivity = trendBull ? activityStrength : trendBear ? -activityStrength : 0
+int rawConfluence = trendScore + momentumScore + structureScore + directionalActivity
+float confluenceScore = math.max(0.0, math.min(100.0, 50.0 + rawConfluence * 0.5))
+int roundedConfluence = int(math.round(confluenceScore))
+
+// Qualitative market-condition context (not a capital-risk or sizing output).
+float atrRatio = not na(atrAverage) and atrAverage > 0 ? atrValue / atrAverage : na
+string volatilityText = na(atrRatio) ? "Warming up" : atrRatio >= 1.5 ? "Elevated range" : atrRatio <= 0.7 ? "Quiet range" : "Normal range"
+string trendQuality = adxValue >= 25 ? "Trend strength firm" : adxValue >= adxMin ? "Trend strength building" : "Trend strength soft"
+string conditionText = volatilityText + " · " + trendQuality
+
+// GG33 timing filter: Green modestly prioritizes; Red requires more confluence.
+int greenAdjustment = isGreenDay ? 3 : 0
+int lp3Adjustment = lp3Boost and isLP3Day ? 2 : 0
+int redAdjustment = muteRed and isRedDay ? 8 : 0
+int effectiveThreshold = sensitivityThreshold - greenAdjustment - lp3Adjustment + redAdjustment
+bool rawBuy = confluenceScore >= effectiveThreshold and trendBull
+bool rawSell = confluenceScore <= (100 - effectiveThreshold) and trendBear
+bool buyEdge = rawBuy and not rawBuy[1]
+bool sellEdge = rawSell and not rawSell[1]
+
+// Entry/reversal and technical exit state is only an indicator-side cue; it
+// does not know whether the user holds a live position or manage an account.
+var int signalState = 0  // 1 = latest cue is long, -1 = latest cue is short, 0 = no active cue
+var int lastSignalBar = na
+var int lastSignalBarIndex = na
+var string lastSignalText = "—"
+bool cooldownOK = na(lastSignalBar) or bar_index - lastSignalBar >= sensitivityCooldown
+bool buyCandidate = buyEdge and marketAllowed and signalTimingOK
+bool sellCandidate = sellEdge and marketAllowed and signalTimingOK
+bool buySignal = buyCandidate and cooldownOK and signalState != 1
+bool sellSignal = sellCandidate and cooldownOK and signalState != -1
+bool exitLong = signalState == 1 and marketAllowed and signalTimingOK and (sellCandidate or (close < emaMid and macdHist < 0))
+bool exitShort = signalState == -1 and marketAllowed and signalTimingOK and (buyCandidate or (close > emaMid and macdHist > 0))
+bool buyExitsShort = buySignal and signalState == -1
+bool sellExitsLong = sellSignal and signalState == 1
+bool exitLongOnly = exitLong and not sellSignal
+bool exitShortOnly = exitShort and not buySignal
+
+// Historical signal-cue ledger. It evaluates completed cue-to-cue outcomes
+// in raw ticks (no sizing, commissions, slippage, or live account position).
+var int btClosedTrades = 0
+var int btWins = 0
+var int btLosses = 0
+var int btBreakeven = 0
+var int btLongTrades = 0
+var int btLongWins = 0
+var int btLongLosses = 0
+var int btLongBreakeven = 0
+var int btShortTrades = 0
+var int btShortWins = 0
+var int btShortLosses = 0
+var int btShortBreakeven = 0
+var float btNetTicks = 0.0
+var float btGrossWinTicks = 0.0
+var float btGrossLossTicks = 0.0
+var float btEntryPrice = na
+var float btLastClosedTicks = na
+var int btLastOutcome = 0  // 0 = none yet, 1 = win, -1 = loss, 2 = breakeven
+
+bool btInRange = time >= backtestStart
+// Statistics are finalized only on confirmed bars, even when Fast intrabar
+// alerts are enabled. Intrabar-only signals may not appear in this ledger.
+int btClosedDirection = (not btInRange or not barstate.isconfirmed) ? 0 : buySignal and signalState == -1 ? -1 : sellSignal and signalState == 1 ? 1 : exitLongOnly ? 1 : exitShortOnly ? -1 : 0
+bool btHasClosedCue = btClosedDirection != 0 and not na(btEntryPrice) and syminfo.mintick > 0
+float btTradeTicks = btClosedDirection == 1 ? (close - btEntryPrice) / syminfo.mintick : (btEntryPrice - close) / syminfo.mintick
+if btHasClosedCue
+    btClosedTrades += 1
+    btNetTicks += btTradeTicks
+    btLastClosedTicks := btTradeTicks
+    btLastOutcome := btTradeTicks > 0 ? 1 : btTradeTicks < 0 ? -1 : 2
+    if btTradeTicks > 0
+        btWins += 1
+        btGrossWinTicks += btTradeTicks
+    else if btTradeTicks < 0
+        btLosses += 1
+        btGrossLossTicks += math.abs(btTradeTicks)
+    else
+        btBreakeven += 1
+    if btClosedDirection == 1
+        btLongTrades += 1
+        if btTradeTicks > 0
+            btLongWins += 1
+        else if btTradeTicks < 0
+            btLongLosses += 1
+        else
+            btLongBreakeven += 1
+    else
+        btShortTrades += 1
+        if btTradeTicks > 0
+            btShortWins += 1
+        else if btTradeTicks < 0
+            btShortLosses += 1
+        else
+            btShortBreakeven += 1
+
+if buySignal and btInRange
+    btEntryPrice := close
+else if sellSignal and btInRange
+    btEntryPrice := close
+else if (exitLongOnly or exitShortOnly) and btInRange
+    btEntryPrice := na
+
+float btWinShare = btClosedTrades > 0 ? 100.0 * btWins / btClosedTrades : na
+float btProfitFactor = btGrossLossTicks > 0 ? btGrossWinTicks / btGrossLossTicks : na
+
+// ── Palette: vivid chart cues with a restrained dark dashboard ───────────────
+color buyColor = color.rgb(0, 190, 155)
+color sellColor = color.rgb(242, 83, 105)
+color exitColor = color.rgb(245, 177, 72)
+color accentColor = color.rgb(65, 190, 211)
+color infoColor = color.rgb(92, 157, 245)
+color panelBg = color.rgb(12, 19, 31)
+color panelRow = color.rgb(19, 29, 44)
+color panelRowAlt = color.rgb(24, 36, 53)
+color panelBorder = color.rgb(47, 66, 87)
+color panelAccent = color.rgb(18, 111, 120)
+color textPrimary = color.rgb(235, 242, 250)
+color textMuted = color.rgb(151, 168, 188)
+color buyLabelColor = isRedDay and muteRed ? color.new(buyColor, 62) : isGreenDay ? buyColor : color.new(buyColor, 4)
+color sellLabelColor = isRedDay and muteRed ? color.new(sellColor, 62) : isGreenDay ? sellColor : color.new(sellColor, 4)
+color channelColor = trendBull ? color.new(buyColor, 91) : trendBear ? color.new(sellColor, 91) : color.new(color.gray, 95)
+
+// ── Trend channel and moving averages ───────────────────────────────────────
+upperPlot = plot(showBands ? upperBand : na, "ATR Channel Upper", color = color.new(buyColor, 12), linewidth = 1)
+lowerPlot = plot(showBands ? lowerBand : na, "ATR Channel Lower", color = color.new(sellColor, 12), linewidth = 1)
+fill(upperPlot, lowerPlot, color = channelColor, title = "Directional ATR Channel")
+plot(showMid ? emaMid : na, "EMA Midline", color = color.new(textPrimary, 36), linewidth = 2)
+plot(showBands ? emaFast : na, "Fast EMA", color = color.new(infoColor, 8), linewidth = 1)
+plot(showHTF and useTF2 ? tf2Ema : na, "Confirmed EMA — MTF 2", color = color.new(color.purple, 20), linewidth = 2)
+plot(confluenceScore, "Composite confluence score (not win probability)", display = display.data_window)
+plot(adxValue, "ADX trend strength", display = display.data_window)
+
+// ── Prior-day/week levels and daily pivots (prior completed candles only) ───
+float priorDayHigh = request.security(syminfo.tickerid, "D", high[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+float priorDayLow = request.security(syminfo.tickerid, "D", low[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+float priorDayClose = request.security(syminfo.tickerid, "D", close[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+float priorWeekHigh = request.security(syminfo.tickerid, "W", high[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+float priorWeekLow = request.security(syminfo.tickerid, "W", low[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+float dailyPivot = (priorDayHigh + priorDayLow + priorDayClose) / 3.0
+float resistance1 = 2.0 * dailyPivot - priorDayLow
+float support1 = 2.0 * dailyPivot - priorDayHigh
+
+// One line/label per level, updated in place to avoid object clutter.
+var int dayStartBar = 0
+bool chartDayChanged = ta.change(time("D")) != 0
+if barstate.isfirst or chartDayChanged
+    dayStartBar := bar_index
+
+f_setLevel(line existing, float y, color col, int styleCode) =>
+    line result = existing
+    levelStyle = styleCode == 0 ? line.style_solid : styleCode == 1 ? line.style_dashed : line.style_dotted
+    if na(result)
+        result := line.new(x1 = dayStartBar, y1 = y, x2 = bar_index + 1, y2 = y, xloc = xloc.bar_index, extend = extend.right, color = col, style = levelStyle, width = 1)
+    else
+        line.set_xy1(result, dayStartBar, y)
+        line.set_xy2(result, bar_index + 1, y)
+        line.set_color(result, col)
+        line.set_style(result, levelStyle)
+    result
+
+f_setLevelLabel(label existing, float y, string txt, color txtColor) =>
+    label result = existing
+    if na(result)
+        result := label.new(x = bar_index + 1, y = y, text = txt, xloc = xloc.bar_index, style = label.style_label_left, color = color.new(color.black, 100), textcolor = txtColor, size = size.tiny)
+    else
+        label.set_xy(result, bar_index + 1, y)
+        label.set_text(result, txt)
+        label.set_textcolor(result, txtColor)
+    result
+
+var line priorDayHighLine = na
+var line priorDayLowLine = na
+var line priorWeekHighLine = na
+var line priorWeekLowLine = na
+var line pivotLine = na
+var line resistance1Line = na
+var line support1Line = na
+var label priorDayHighLabel = na
+var label priorDayLowLabel = na
+var label priorWeekHighLabel = na
+var label priorWeekLowLabel = na
+var label pivotLabel = na
+var label resistance1Label = na
+var label support1Label = na
+
+if showLevels and not na(priorDayHigh) and not na(priorDayLow)
+    priorDayHighLine := f_setLevel(priorDayHighLine, priorDayHigh, color.new(sellColor, 40), 1)
+    priorDayLowLine := f_setLevel(priorDayLowLine, priorDayLow, color.new(buyColor, 40), 1)
+    priorWeekHighLine := f_setLevel(priorWeekHighLine, priorWeekHigh, color.new(textMuted, 62), 2)
+    priorWeekLowLine := f_setLevel(priorWeekLowLine, priorWeekLow, color.new(textMuted, 62), 2)
+    priorDayHighLabel := f_setLevelLabel(priorDayHighLabel, priorDayHigh, "PDH", sellColor)
+    priorDayLowLabel := f_setLevelLabel(priorDayLowLabel, priorDayLow, "PDL", buyColor)
+    priorWeekHighLabel := f_setLevelLabel(priorWeekHighLabel, priorWeekHigh, "PWH", textMuted)
+    priorWeekLowLabel := f_setLevelLabel(priorWeekLowLabel, priorWeekLow, "PWL", textMuted)
+    if showPivots
+        pivotLine := f_setLevel(pivotLine, dailyPivot, color.new(exitColor, 25), 0)
+        resistance1Line := f_setLevel(resistance1Line, resistance1, color.new(sellColor, 38), 2)
+        support1Line := f_setLevel(support1Line, support1, color.new(buyColor, 38), 2)
+        pivotLabel := f_setLevelLabel(pivotLabel, dailyPivot, "PIVOT", exitColor)
+        resistance1Label := f_setLevelLabel(resistance1Label, resistance1, "R1", sellColor)
+        support1Label := f_setLevelLabel(support1Label, support1, "S1", buyColor)
+
+// ── BUY / SELL entries, reversals, and technical EXIT cues ──────────────────
+if buySignal
+    lastSignalBar := bar_index
+    lastSignalBarIndex := bar_index
+    signalState := 1
+    string buyEvent = buyExitsShort ? "BUY · EXIT SHORT" : "BUY"
+    string buyTag = (muteRed and isRedDay ? " ⚠" : "") + (lp3Boost and isLP3Day ? " ★ LP3" : "")
+    if showLabels
+        label.new(bar_index, low, buyEvent + "\n" + str.tostring(roundedConfluence) + "/100" + buyTag, style = label.style_label_up, color = buyLabelColor, textcolor = color.white, size = size.small)
+    lastSignalText := buyEvent + " @ " + str.tostring(close, format.mintick) + " · " + str.tostring(roundedConfluence) + "/100"
+else if sellSignal
+    lastSignalBar := bar_index
+    lastSignalBarIndex := bar_index
+    signalState := -1
+    string sellEvent = sellExitsLong ? "SELL · EXIT LONG" : "SELL"
+    string sellTag = (muteRed and isRedDay ? " ⚠" : "") + (lp3Boost and isLP3Day ? " ★ LP3" : "")
+    if showLabels
+        label.new(bar_index, high, sellEvent + "\n" + str.tostring(roundedConfluence) + "/100" + sellTag, style = label.style_label_down, color = sellLabelColor, textcolor = color.white, size = size.small)
+    lastSignalText := sellEvent + " @ " + str.tostring(close, format.mintick) + " · " + str.tostring(roundedConfluence) + "/100"
+else if exitLongOnly
+    lastSignalBar := bar_index
+    lastSignalBarIndex := bar_index
+    signalState := 0
+    if showLabels and showExitLabels
+        label.new(bar_index, high, "EXIT LONG", style = label.style_label_down, color = color.new(exitColor, 5), textcolor = panelBg, size = size.tiny)
+    lastSignalText := "EXIT LONG @ " + str.tostring(close, format.mintick)
+else if exitShortOnly
+    lastSignalBar := bar_index
+    lastSignalBarIndex := bar_index
+    signalState := 0
+    if showLabels and showExitLabels
+        label.new(bar_index, low, "EXIT SHORT", style = label.style_label_up, color = color.new(exitColor, 5), textcolor = panelBg, size = size.tiny)
+    lastSignalText := "EXIT SHORT @ " + str.tostring(close, format.mintick)
+
+// ── Refined compact dashboard ────────────────────────────────────────────────
+var table dashboard = table.new(position.top_right, 2, 11, bgcolor = panelBg, border_width = 1, border_color = panelBorder, frame_width = 1, frame_color = color.new(accentColor, 38))
+string trendText = trendBull ? "Bullish" : trendBear ? "Bearish" : "Neutral"
+string channelText = close > upperBand ? "Above upper band" : close < lowerBand ? "Below lower band" : close > emaMid ? "Upper channel half" : "Lower channel half"
+string strengthText = isGreenDay ? "GREEN PRIORITY" : isRedDay ? "RED CAUTION" : "NEUTRAL"
+string lp3Text = isLP3Day ? "LP3 resonance" : "Clarity · deal flow"
+string marketText = isCrypto ? "CRYPTO OFF" : "NON-CRYPTO"
+string alertTimingText = fastIntrabar ? "FAST · may repaint" : "CONFIRMED CLOSE"
+string signalStateText = signalState == 1 ? "LONG CUE ACTIVE" : signalState == -1 ? "SHORT CUE ACTIVE" : "NO ACTIVE CUE"
+string recentSignal = na(lastSignalBarIndex) ? "No cue yet" : lastSignalText + " · " + str.tostring(bar_index - lastSignalBarIndex) + " bars ago"
+string levelsText = "PDH " + str.tostring(priorDayHigh, format.mintick) + "  ·  PDL " + str.tostring(priorDayLow, format.mintick) + "  ·  P " + str.tostring(dailyPivot, format.mintick)
+string sensitivityShort = sensitivityPreset == "Conservative" ? "CONS" : sensitivityPreset == "Responsive" ? "RESP" : "STD"
+color dayBadgeColor = isGreenDay ? color.new(buyColor, 72) : isRedDay ? color.new(sellColor, 72) : panelRowAlt
+color trendBadgeColor = trendBull ? color.new(buyColor, 82) : trendBear ? color.new(sellColor, 82) : panelRowAlt
+color signalBadgeColor = signalState == 1 ? color.new(buyColor, 72) : signalState == -1 ? color.new(sellColor, 72) : panelRow
+color marketBadgeColor = isCrypto ? color.new(sellColor, 68) : panelRow
+color alertBadgeColor = fastIntrabar ? color.new(exitColor, 66) : panelRow
+
+if barstate.islast
+    if showDash
+        table.cell(dashboard, 0, 0, "TRADEVISOR  ·  GG33", text_color = color.white, bgcolor = panelAccent, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 1, 0, syminfo.ticker + "  ·  " + timeframe.period, text_color = textPrimary, bgcolor = panelBg, text_size = size.small, text_halign = text.align_right)
+        table.cell(dashboard, 0, 1, "GG33 DAY", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 1, str.tostring(universalDay) + "  ·  " + dayColor + "  ·  " + dayDate, text_color = textPrimary, bgcolor = dayBadgeColor, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 2, "TREND / MTF", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 2, trendText + "  ·  " + mtfText, text_color = textPrimary, bgcolor = trendBadgeColor, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 3, "CONFLUENCE", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 3, str.tostring(roundedConfluence) + "/100  ·  T " + str.tostring(effectiveThreshold) + "  ·  CD " + str.tostring(sensitivityCooldown) + "  ·  " + sensitivityShort, text_color = accentColor, bgcolor = panelRowAlt, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 4, "SIGNAL STATE", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 4, signalStateText, text_color = textPrimary, bgcolor = signalBadgeColor, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 5, "LAST EVENT", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 5, recentSignal, text_color = textPrimary, bgcolor = panelRowAlt, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 6, "ATR CHANNEL", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 6, channelText, text_color = textPrimary, bgcolor = panelRow, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 7, "KEY LEVELS", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 7, levelsText, text_color = textPrimary, bgcolor = panelRowAlt, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 8, "MARKET / CONDITIONS", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 8, marketText + "  ·  " + conditionText, text_color = textPrimary, bgcolor = marketBadgeColor, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 9, "FILTER / LP3", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 9, strengthText + "  ·  " + lp3Text, text_color = textPrimary, bgcolor = dayBadgeColor, text_size = size.small, text_halign = text.align_left)
+        table.cell(dashboard, 0, 10, "ALERT MODE", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(dashboard, 1, 10, alertTimingText, text_color = textPrimary, bgcolor = alertBadgeColor, text_size = size.small, text_halign = text.align_left)
+    else
+        table.clear(dashboard, 0, 0, 1, 10)
+
+// Separate styled historical table; scores only completed signal cues.
+var table backtestTable = table.new(position.bottom_right, 2, 6, bgcolor = panelBg, border_width = 1, border_color = panelBorder, frame_width = 1, frame_color = color.new(accentColor, 55))
+string btClosedSummary = "W " + str.tostring(btWins) + "  ·  L " + str.tostring(btLosses) + "  ·  BE " + str.tostring(btBreakeven) + "  /  " + str.tostring(btClosedTrades)
+string btWinShareText = na(btWinShare) ? "n/a" : str.tostring(btWinShare, "#.0") + "% historical"
+string btLongSummary = "W " + str.tostring(btLongWins) + "  ·  L " + str.tostring(btLongLosses) + "  ·  BE " + str.tostring(btLongBreakeven) + "  /  " + str.tostring(btLongTrades)
+string btShortSummary = "W " + str.tostring(btShortWins) + "  ·  L " + str.tostring(btShortLosses) + "  ·  BE " + str.tostring(btShortBreakeven) + "  /  " + str.tostring(btShortTrades)
+string btProfitFactorText = na(btProfitFactor) ? "n/a" : str.tostring(btProfitFactor, "#.##")
+string btNetText = str.tostring(btNetTicks, "#.##") + " ticks  ·  PF " + btProfitFactorText
+
+if barstate.islast
+    if showBacktestStats
+        table.cell(backtestTable, 0, 0, "HISTORICAL · OUTCOMES", text_color = color.white, bgcolor = panelAccent, text_size = size.small, text_halign = text.align_left)
+        table.cell(backtestTable, 1, 0, syminfo.ticker + "  ·  " + timeframe.period, text_color = textPrimary, bgcolor = panelBg, text_size = size.small, text_halign = text.align_right)
+        table.cell(backtestTable, 0, 1, "CLOSED CUES", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(backtestTable, 1, 1, btClosedSummary, text_color = textPrimary, bgcolor = panelRow, text_size = size.small, text_halign = text.align_left)
+        table.cell(backtestTable, 0, 2, "WIN SHARE", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(backtestTable, 1, 2, btWinShareText, text_color = accentColor, bgcolor = panelRowAlt, text_size = size.small, text_halign = text.align_left)
+        table.cell(backtestTable, 0, 3, "LONG CUES", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(backtestTable, 1, 3, btLongSummary, text_color = buyColor, bgcolor = panelRow, text_size = size.small, text_halign = text.align_left)
+        table.cell(backtestTable, 0, 4, "SHORT CUES", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(backtestTable, 1, 4, btShortSummary, text_color = sellColor, bgcolor = panelRowAlt, text_size = size.small, text_halign = text.align_left)
+        table.cell(backtestTable, 0, 5, "NET TICKS / PF", text_color = textMuted, bgcolor = panelBg, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(backtestTable, 1, 5, btNetText, text_color = textPrimary, bgcolor = panelRow, text_size = size.small, text_halign = text.align_left)
+    else
+        table.clear(backtestTable, 0, 0, 1, 5)
+
+// ── Alert context: entry/exit + confluence + bands/levels + GG33/LP3 ─────────
+string bandContext = close > upperBand ? "above the upper ATR band" : close < lowerBand ? "below the lower ATR band" : "inside the ATR channel"
+string levelContext = close > dailyPivot ? "above daily Pivot" : close < dailyPivot ? "below daily Pivot" : "at daily Pivot"
+string macdContext = macdHist > 0 ? "MACD positive" : macdHist < 0 ? "MACD negative" : "MACD flat"
+string signalContext = "Confluence " + trendText + " trend, MTF " + mtfText + ", RSI " + str.tostring(int(math.round(rsiValue))) + ", Stoch " + str.tostring(int(math.round(stochValue))) + ", CCI " + str.tostring(int(math.round(cciValue))) + ", ADX " + str.tostring(int(math.round(adxValue))) + ", " + macdContext + ", " + bandContext + ", " + levelContext + "; PDH " + str.tostring(priorDayHigh, format.mintick) + " / PDL " + str.tostring(priorDayLow, format.mintick) + ". Market conditions: " + conditionText + "."
+string dayContext = "Universal Day " + str.tostring(universalDay) + " — " + dayColor + " (" + dayDate + ")."
+string processNote = "Life Path 3 process: clarity first; keep deal flow clear."
+
+f_alertPayload(string message, string eventName) =>
+    string lastOutcomeText = btLastOutcome == 1 ? "win" : btLastOutcome == -1 ? "loss" : btLastOutcome == 2 ? "breakeven" : "none"
+    string closeTimeJson = na(time_close) ? "null" : str.tostring(time_close)
+    string lastTicksJson = na(btLastClosedTicks) ? "null" : str.tostring(btLastClosedTicks, "#.##")
+    string winShareJson = na(btWinShare) ? "null" : str.tostring(btWinShare, "#.0")
+    string factorJson = na(btProfitFactor) ? "null" : str.tostring(btProfitFactor, "#.##")
+    string structuredJson = "{\"event\":\"" + eventName + "\",\"symbol\":\"" + syminfo.ticker + "\",\"time_close\":" + closeTimeJson + ",\"price\":" + str.tostring(close, format.mintick) + ",\"score\":" + str.tostring(roundedConfluence) + ",\"universal_day\":" + str.tostring(universalDay) + ",\"day_color\":\"" + dayColor + "\",\"day_date\":\"" + dayDate + "\",\"trend\":\"" + trendText + "\",\"rsi\":" + str.tostring(int(math.round(rsiValue))) + ",\"adx\":" + str.tostring(int(math.round(adxValue))) + ",\"market_conditions\":\"" + conditionText + "\",\"lp3_note\":\"clarity first; keep deal flow clear\",\"mtf_bull\":" + str.tostring(mtfBullVotes) + ",\"mtf_bear\":" + str.tostring(mtfBearVotes) + ",\"closed_trades\":" + str.tostring(btClosedTrades) + ",\"wins\":" + str.tostring(btWins) + ",\"losses\":" + str.tostring(btLosses) + ",\"breakeven\":" + str.tostring(btBreakeven) + ",\"long_trades\":" + str.tostring(btLongTrades) + ",\"long_wins\":" + str.tostring(btLongWins) + ",\"long_losses\":" + str.tostring(btLongLosses) + ",\"long_breakeven\":" + str.tostring(btLongBreakeven) + ",\"short_trades\":" + str.tostring(btShortTrades) + ",\"short_wins\":" + str.tostring(btShortWins) + ",\"short_losses\":" + str.tostring(btShortLosses) + ",\"short_breakeven\":" + str.tostring(btShortBreakeven) + ",\"historical_win_share\":" + winShareJson + ",\"net_ticks\":" + str.tostring(btNetTicks, "#.##") + ",\"profit_factor\":" + factorJson + ",\"last_closed_ticks\":" + lastTicksJson + ",\"last_outcome\":\"" + lastOutcomeText + "\"}"
+    string discordPayload = "{\"content\":\"" + message + "\"}"
+    alertFormat == "Discord JSON" ? discordPayload : alertFormat == "Structured JSON" ? structuredJson : message
+
+if buySignal
+    string buyAlertEvent = buyExitsShort ? "BUY / EXIT SHORT" : "BUY"
+    string buyEventCode = buyExitsShort ? "BUY_EXIT_SHORT" : "BUY"
+    alert(f_alertPayload("TradeVisorAI " + buyAlertEvent + " " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " · Score " + str.tostring(roundedConfluence) + "/100. " + signalContext + " " + dayContext + " " + processNote, buyEventCode), alertFrequency)
+if sellSignal
+    string sellAlertEvent = sellExitsLong ? "SELL / EXIT LONG" : "SELL"
+    string sellEventCode = sellExitsLong ? "SELL_EXIT_LONG" : "SELL"
+    alert(f_alertPayload("TradeVisorAI " + sellAlertEvent + " " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " · Score " + str.tostring(roundedConfluence) + "/100. " + signalContext + " " + dayContext + " " + processNote, sellEventCode), alertFrequency)
+if exitLongOnly
+    alert(f_alertPayload("TradeVisorAI EXIT LONG " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + ". " + signalContext + " " + dayContext + " " + processNote, "EXIT_LONG"), alertFrequency)
+if exitShortOnly
+    alert(f_alertPayload("TradeVisorAI EXIT SHORT " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + ". " + signalContext + " " + dayContext + " " + processNote, "EXIT_SHORT"), alertFrequency)
+
+// ── Crypto-only restriction notice (one label, updated in place) ─────────────
+var label warningLabel = na
+bool showWarning = isCrypto
+if barstate.islast and showWarning
+    string warningText = "Crypto symbols are excluded from TradeVisorAI signals\nUse any non-crypto TradingView market"
+    if na(warningLabel)
+        warningLabel := label.new(bar_index, high, warningText, style = label.style_label_down, color = color.new(sellColor, 8), textcolor = color.white, size = size.small)
+    else
+        label.set_xy(warningLabel, bar_index, high)
+        label.set_text(warningLabel, warningText)
