@@ -1,6 +1,6 @@
 # Store TradeVisorAI alerts with Make or Zapier
 
-The Pine indicator sends alert events in the existing Structured JSON format. Make or Zapier can receive new events and append them to Google Sheets, Airtable, or another supported destination. **Confirmed bar close is the default.** An optional **Fast intrabar (may repaint)** timing mode sends earlier, but the condition may change or disappear before the candle closes; it is not equivalent to a confirmed historical result.
+The Pine indicator's dynamic `alert()` route can send events in the existing Structured JSON format. Make or Zapier can receive new events and append them to Google Sheets, Airtable, or another supported destination. Choose **Any alert() function call** for this route; the separate static `TradeVisorAI BUY/SELL/EXIT` alert conditions do not carry the 32-field JSON payload. **Confirmed bar close is the default.** An optional **Fast intrabar (may repaint)** timing mode sends earlier, but the condition may change or disappear before the candle closes; it is not equivalent to a confirmed historical result.
 
 **Selected destination:** Google Sheets. **Recommended route:** [Make.com](https://www.make.com/) → Google Sheets; Zapier → Google Sheets is an alternative. This is an external automation, not a direct Pine-to-Drive connection. Use the header row in [`backtest_log_template.csv`](backtest_log_template.csv). You create and control the receiving automation and destination account.
 
@@ -26,7 +26,7 @@ The webhook URL is private: paste it in the TradingView alert's **Webhook URL** 
 2. Create or open a spreadsheet and add the header row from [`backtest_log_template.csv`](backtest_log_template.csv) to the `Alert Log` tab. The field list is also shown below.
 3. Add **Google Sheets → Add a Row** after the webhook module, select your spreadsheet and worksheet, then map each received JSON property to its matching column. Map numeric fields to numeric columns; preserve `null` where the receiver supports it or leave the corresponding cell blank.
 4. Run the scenario once so Make listens for a sample payload. If no signal is available for a live test, use the receiver's test tools; do not expect TradingView to replay historical bars.
-5. In TradingView, add the indicator to **any non-crypto chart** and set **Alerts & Delivery → Dynamic alert payload** to **Structured JSON**. Choose **Confirmed bar close** for the default non-repainting behavior, or **Fast intrabar (may repaint)** if earlier alerts are worth the repaint risk. Create an alert for **Any alert() function call** and paste the Make URL into TradingView's **Webhook URL** field.
+5. In TradingView, add the indicator to **any non-crypto chart** and set **Alerts & Delivery → Dynamic alert payload** to **Structured JSON**. Choose **Confirmed bar close** for the default non-repainting behavior, or **Fast intrabar (may repaint)** if earlier alerts are worth the repaint risk. Create an alert for **Any alert() function call** (do not choose one of the static per-event alert conditions for this JSON flow) and paste the Make URL into TradingView's **Webhook URL** field.
 6. Save and enable both the TradingView alert and the Make scenario. The next qualifying live event will be sent using the selected timing mode. TradingView alerts keep a snapshot of their settings; recreate the alert after changing the indicator, inputs, or timing mode.
 
 ## Zapier → Google Sheets or Airtable
@@ -34,7 +34,7 @@ The webhook URL is private: paste it in the TradingView alert's **Webhook URL** 
 1. Create a Zap with **Webhooks by Zapier → Catch Hook** as the trigger and copy the generated URL.
 2. Create the destination action: for example, **Google Sheets → Create Spreadsheet Row** or **Airtable → Create Record**.
 3. Map the captured JSON properties to the destination columns/fields.
-4. In TradingView, choose **Structured JSON** and the desired alert timing, create an alert for **Any alert() function call**, and paste the Catch Hook URL into the webhook field.
+4. In TradingView, choose **Structured JSON** and the desired alert timing, create an alert for **Any alert() function call** (not the static per-event alert conditions), and paste the Catch Hook URL into the webhook field.
 5. Test and turn on the Zap. It will log future events after the alert is active. Recreate the TradingView alert if you later change its settings.
 
 ## Existing 32-field column order

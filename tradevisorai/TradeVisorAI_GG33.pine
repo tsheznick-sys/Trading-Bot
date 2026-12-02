@@ -12,9 +12,9 @@
 //
 // Confirmed bar close is the default signal/alert mode. Optional Fast intrabar
 // alerts may repaint; historical outcome statistics count confirmed cues only.
-// Default strict entries require chart-local trend/ADX and a majority of the
-// available completed higher-timeframe votes; an unfiltered baseline is shown
-// beside the confirmed-only OOS tick comparison. No future HTF values are used.
+// Default entries require chart-local direction and ADX; an optional stricter
+// mode also requires a majority of available completed HTF votes. An unfiltered
+// baseline is shown beside confirmed-only OOS ticks. No future HTF values are used.
 // No stop, target, sizing, or account-risk rules are included; signal state is
 // not a live brokerage position. The score is not a win probability.
 //
@@ -58,8 +58,8 @@ diLen = input.int(14, "DMI length", minval = 2, group = grpSignal)
 adxSmooth = input.int(14, "ADX smoothing", minval = 2, group = grpSignal)
 adxMin = input.float(18.0, "ADX trend-strength threshold", minval = 5, step = 0.5, group = grpSignal)
 donLen = input.int(20, "Donchian structure length", minval = 5, group = grpSignal)
-regimeFilterMode = input.string("Strict trend + HTF majority", "Entry regime filter", options = ["Strict trend + HTF majority", "Trend + ADX only", "Off (baseline check)"], group = grpSignal, tooltip = "Strict mode requires directional trend, ADX above the regime floor, and a majority of available completed higher timeframes aligned. If no higher timeframe is available, it falls back to local trend plus ADX. The dashboard and OOS table expose the filter's behavior; this does not guarantee better results.")
-regimeAdxMin = input.float(22.0, "Minimum ADX for trend entries", minval = 10, maxval = 50, step = 0.5, group = grpSignal, tooltip = "Regime floor used by the entry gate. Test alternatives only on the training period, then preserve an untouched out-of-sample date range.")
+regimeFilterMode = input.string("Trend + ADX only", "Entry regime filter", options = ["Strict trend + HTF majority", "Trend + ADX only", "Off (baseline check)"], group = grpSignal, tooltip = "Balanced default requires directional chart trend and ADX. Strict mode additionally requires a majority of available completed higher-timeframe votes aligned. If no higher timeframe is available, strict mode falls back to local trend plus ADX. Use the dashboard and an untouched OOS window to compare settings; more cues do not guarantee better results.")
+regimeAdxMin = input.float(18.0, "Minimum ADX for trend entries", minval = 10, maxval = 50, step = 0.5, group = grpSignal, tooltip = "Default floor is 18 to avoid suppressing as many setups across different feeds and timeframes. Strict mode remains available; evaluate alternatives on training data and preserve an untouched out-of-sample range.")
 sensitivityPreset = input.string("Standard", "Signal sensitivity", options = ["Conservative", "Standard", "Responsive"], group = grpSignal, tooltip = "Standard preserves the original 70 trigger and 5-bar cooldown. Conservative raises the trigger and lengthens cooldown; Responsive lowers both and may produce more signals, not better results.")
 threshold = input.int(70, "Base confluence trigger threshold (0–100)", minval = 55, maxval = 90, group = grpSignal, tooltip = "Composite technical score only. It is not a win probability, forecast accuracy, or expected return. Sensitivity presets adjust this bounded base value by at most 5 points.")
 cooldown = input.int(5, "Base minimum bars between entry/reversal cues", minval = 1, maxval = 100, group = grpSignal, tooltip = "Sensitivity presets adjust this bounded base value by at most 3 bars.")
@@ -70,7 +70,7 @@ showExitLabels = input.bool(true, "Show technical EXIT labels", group = grpSigna
 useVWAP = input.bool(true, "Use VWAP in structure score (EMA fallback if unavailable)", group = grpSignal)
 
 grpAlerts = "Alerts & Delivery"
-alertFormat = input.string("Plain text", "Dynamic alert payload", options = ["Plain text", "Discord JSON", "Structured JSON"], group = grpAlerts, tooltip = "Use Structured JSON with Make Custom Webhook → Google Sheets or another receiver. Put the webhook URL in the TradingView alert's Webhook URL field, never in Pine. Webhook delivery requires a TradingView plan with webhook access.")
+alertFormat = input.string("Plain text", "Dynamic alert payload", options = ["Plain text", "Discord JSON", "Structured JSON"], group = grpAlerts, tooltip = "Applies only to Any alert() function call. Use Structured JSON with Make Custom Webhook → Google Sheets or another receiver. The separate BUY/SELL/EXIT alertcondition choices use simple static messages. Put the webhook URL in TradingView's alert Webhook URL field, never in Pine. Webhook delivery requires a TradingView plan with webhook access.")
 alertTiming = input.string("Confirmed bar close", "Alert timing", options = ["Confirmed bar close", "Fast intrabar (may repaint)"], group = grpAlerts, tooltip = "Confirmed bar close is the non-repainting default. Fast intrabar can alert before the candle closes; conditions and labels may disappear or change. Historical outcome statistics always count confirmed cues only.")
 bool fastIntrabar = alertTiming == "Fast intrabar (may repaint)"
 bool signalTimingOK = barstate.isconfirmed or (fastIntrabar and barstate.isrealtime)
@@ -277,8 +277,9 @@ int redAdjustment = muteRed and isRedDay ? 8 : 0
 int effectiveThreshold = sensitivityThreshold - greenAdjustment - lp3Adjustment + redAdjustment
 
 // Unfiltered score-edge is retained as a same-chart, same-parameter baseline.
-// The default strict gate adds a directional ADX regime and a majority of
-// available completed-HTF votes. HTFs stay offset by [1] with lookahead_on.
+// The default balanced gate adds chart-local direction and ADX; the optional
+// strict mode also requires a majority of available completed-HTF votes. HTFs
+// stay offset by [1] with lookahead_on.
 int requiredMtfVotes = mtfAvailable > 0 ? int(mtfAvailable / 2) + 1 : 0
 bool longMtfAligned = mtfAvailable == 0 or mtfBullVotes >= requiredMtfVotes
 bool shortMtfAligned = mtfAvailable == 0 or mtfBearVotes >= requiredMtfVotes
@@ -781,6 +782,14 @@ if exitLongOnly
     alert(f_alertPayload("TradeVisorAI EXIT LONG " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + ". " + signalContext + " " + dayContext + " " + processNote, "EXIT_LONG"), alertFrequency)
 if exitShortOnly
     alert(f_alertPayload("TradeVisorAI EXIT SHORT " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + ". " + signalContext + " " + dayContext + " " + processNote, "EXIT_SHORT"), alertFrequency)
+
+// Static alertcondition choices are available for simple per-event alerts.
+// Use these OR the dynamic Any alert() function call route, not both, to avoid
+// duplicate notifications for the same signal.
+alertcondition(buySignal, title = "TradeVisorAI BUY", message = "BUY / long reversal | {{exchange}}:{{ticker}} | {{interval}} | close {{close}}")
+alertcondition(sellSignal, title = "TradeVisorAI SELL", message = "SELL / short reversal | {{exchange}}:{{ticker}} | {{interval}} | close {{close}}")
+alertcondition(exitLongOnly, title = "TradeVisorAI EXIT LONG", message = "EXIT LONG | {{exchange}}:{{ticker}} | {{interval}} | close {{close}}")
+alertcondition(exitShortOnly, title = "TradeVisorAI EXIT SHORT", message = "EXIT SHORT | {{exchange}}:{{ticker}} | {{interval}} | close {{close}}")
 
 // ── Crypto-only restriction notice (one label, updated in place) ─────────────
 var label warningLabel = na
