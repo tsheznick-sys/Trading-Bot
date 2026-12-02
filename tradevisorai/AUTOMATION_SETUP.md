@@ -12,7 +12,7 @@ In the indicator settings, set **Alerts & Delivery → Dynamic alert payload** t
 - Confluence score, Universal Day number/color/date, trend, RSI/ADX, market-condition text, Life Path 3 note, and MTF bull/bear votes.
 - The current loaded-chart outcome summary: closed trades, wins, losses, breakevens, long/short outcome counts, historical win share, net ticks, profit factor, and the most recently closed trade result.
 
-The 32-column schema is unchanged; sensitivity preset and alert-timing settings are **not** extra JSON fields. `time_close` is the chart bar's closing timestamp in Unix epoch milliseconds. In Fast intrabar mode the webhook may arrive before that timestamp, and `price` reflects the value when the alert condition fired. The payload does not contain a separate actual-receipt-time field. Some historical-summary values can be JSON `null` until enough data exists.
+The 32-column schema is unchanged; sensitivity preset, regime-filter settings, and the on-chart OOS comparison are **not** extra JSON fields. `time_close` is the chart bar's closing timestamp in Unix epoch milliseconds. In Fast intrabar mode the webhook may arrive before that timestamp, and `price` reflects the value when the alert condition fired. The payload does not contain a separate actual-receipt-time field. Some historical-summary values can be JSON `null` until enough data exists.
 
 ## Before connecting a webhook
 
